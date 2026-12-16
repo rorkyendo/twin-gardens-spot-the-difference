@@ -54,6 +54,13 @@ const S = {
   floaters: [], // score popups {x, y, text, until, color}
   shakeUntil: 0,
   foundAt: {},
+  rings: [], // expanding genjutsu rings {x,y,start,color,maxR}
+  displayScore: 0,
+  flashUntil: 0,
+  overlayAt: -9,
+  transitionAt: -9,
+  comboAt: -9,
+  heartPopAt: -9,
   best: Number(localStorage.getItem('twin-gardens-best') || 0),
   unlocked: Math.min(LEVELS.length - 1, Number(localStorage.getItem('twin-gardens-unlocked') || 0)),
   stars: JSON.parse(localStorage.getItem('twin-gardens-stars') || '[]'),
@@ -68,6 +75,15 @@ let view = { scale: 1, ox: 0, oy: 0 };
 
 function level() { return LEVELS[S.level]; }
 function remaining() { return level().diffs.length - S.found.size; }
+
+// Remotion-style spring: overshoot then settle (stiffness/damping tuned by eye).
+function spring01(x) {
+  if (x >= 1) return 1;
+  if (x <= 0) return 0;
+  return 1 - Math.exp(-6.5 * x) * Math.cos(11 * x);
+}
+function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
 
 function say(text) { statusEl.textContent = text; }
 function toast(text, seconds = 2.4) {
@@ -89,6 +105,9 @@ function startLevel(index, keepScore = true) {
   S.wrongFlash = null;
   S.particles = [];
   S.floaters = [];
+  S.rings = [];
+  S.transitionAt = S.elapsed;
+  S.displayScore = keepScore ? S.score : 0;
   S.lastTickSecond = -1;
   if (!keepScore) S.score = 0;
   S.levelStartScore = S.score;
@@ -103,6 +122,19 @@ function starsFor() {
 }
 
 function levelCleared() {
+  S.flashUntil = S.elapsed + 0.45;
+  S.overlayAt = S.elapsed + 0.28; // hit-stop beat before the card springs in
+  if (!reducedMotion) {
+    for (let i = 0; i < 70; i++) {
+      const a = Math.random() * Math.PI * 2, sp = 90 + Math.random() * 300;
+      S.particles.push({ x: W / 2, y: 300, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 190,
+        life: 1 + Math.random() * 0.8, age: 0, r: 2.4 + Math.random() * 3.6, petal: i % 3 === 0,
+        rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 9,
+        color: ['#ffd23e', '#ff8fab', '#7cc46a', '#ffffff', '#ffb703'][i % 5] });
+    }
+    S.rings.push({ x: W / 2, y: 300, start: S.elapsed, color: '#ffd23e', maxR: 340 });
+    S.rings.push({ x: W / 2, y: 300, start: S.elapsed + 0.12, color: '#ff8fab', maxR: 260 });
+  }
   const bonus = Math.round(S.timeLeft) * 10 + S.hearts * 50;
   S.score += bonus;
   const stars = starsFor();
@@ -142,6 +174,7 @@ function burst(panel, x, y, color = '#ffd23e') {
     S.particles.push({
       x: px, y: py, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 50,
       life: 0.7 + Math.random() * 0.4, age: 0, r: 2 + Math.random() * 3.4,
+      petal: i % 2 === 0, rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 10,
       color: [color, '#ffffff', '#57ab67', '#ff8fab'][i % 4],
     });
   }
@@ -166,7 +199,14 @@ function markAt(panel, x, y) {
     S.score += gained;
     if (S.hintId === bestDiff.id) S.hintId = null;
     sound.found(S.combo);
+    S.comboAt = S.elapsed;
     burst(panel, bestDiff.x, bestDiff.y);
+    if (!reducedMotion) {
+      for (const pp of PANELS) {
+        S.rings.push({ x: pp.x + bestDiff.x, y: pp.y + bestDiff.y, start: S.elapsed, color: '#2fbf71', maxR: bestDiff.r * 2.6 });
+        S.rings.push({ x: pp.x + bestDiff.x, y: pp.y + bestDiff.y, start: S.elapsed + 0.1, color: '#ffd23e', maxR: bestDiff.r * 1.9 });
+      }
+    }
     S.floaters.push({
       x: PANELS[panel].x + bestDiff.x, y: PANELS[panel].y + bestDiff.y - bestDiff.r - 8,
       text: `+${gained}`, until: S.elapsed + 1.1, color: '#ffe66d',
@@ -187,6 +227,8 @@ function markAt(panel, x, y) {
   S.hearts -= 1;
   S.timeLeft = Math.max(0, S.timeLeft - WRONG_TIME_PENALTY);
   S.wrongFlash = { panel, x, y, until: S.elapsed + 0.55 };
+  S.heartPopAt = S.elapsed;
+  if (!reducedMotion) S.rings.push({ x: PANELS[panel].x + x, y: PANELS[panel].y + y, start: S.elapsed, color: '#ff5d73', maxR: 64 });
   S.shakeUntil = S.elapsed + 0.32;
   sound.wrong();
   S.floaters.push({
@@ -313,6 +355,7 @@ function drawPanels(t) {
     light.addColorStop(1, 'rgba(20,40,28,0.13)');
     ctx.fillStyle = light;
     ctx.fillRect(x, y, PANEL_W, PANEL_H);
+    drawPetals(x, y, PANEL_W, PANEL_H, t, 14, 0.5);
     ctx.restore();
     rr(x - 5, y - 5, PANEL_W + 10, PANEL_H + 10, 20);
     ctx.strokeStyle = 'rgba(255,183,3,0.55)';
@@ -329,6 +372,70 @@ function drawPanels(t) {
   drawMarkers(t);
 }
 
+// Deterministic drifting petals. Same seed + same t in both panels, so the
+// atmosphere is phase-locked and can never leak a difference.
+function drawPetals(ox, oy, w, h, t, count, alpha) {
+  if (reducedMotion) return;
+  ctx.save();
+  for (let i = 0; i < count; i++) {
+    const seed = i * 137.5;
+    const speed = 14 + (i % 5) * 5;
+    const px = ox + ((seed * 7.3 + t * speed) % (w + 60)) - 30;
+    const py = oy + ((seed * 3.1 + t * (9 + (i % 4) * 4)) % (h + 40)) - 20
+      + Math.sin(t * 1.4 + seed) * 12;
+    const rot = t * (0.6 + (i % 3) * 0.35) + seed;
+    const sway = 0.65 + 0.35 * Math.sin(t * 2.1 + seed * 2);
+    ctx.save();
+    ctx.translate(px, py); ctx.rotate(rot); ctx.scale(1, sway);
+    ctx.globalAlpha = alpha * (0.35 + 0.3 * Math.sin(t + seed) ** 2);
+    ctx.beginPath(); ctx.ellipse(0, 0, 7, 3.6, 0, 0, Math.PI * 2);
+    ctx.fillStyle = i % 3 === 0 ? '#ffb7c9' : i % 3 === 1 ? '#ffe9a8' : '#bfe3b4';
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawRings() {
+  if (reducedMotion) return;
+  for (const r of S.rings) {
+    const age = (S.elapsed - r.start) / 0.65;
+    if (age < 0 || age > 1) continue;
+    const rad = 8 + easeOutCubic(age) * r.maxR;
+    ctx.save();
+    ctx.globalAlpha = (1 - age) * 0.85;
+    ctx.beginPath(); ctx.arc(r.x, r.y, rad, 0, Math.PI * 2);
+    ctx.strokeStyle = r.color; ctx.lineWidth = 4.5 * (1 - age) + 1; ctx.stroke();
+    ctx.globalAlpha = (1 - age) * 0.35;
+    ctx.beginPath(); ctx.arc(r.x, r.y, rad * 0.72, 0, Math.PI * 2);
+    ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawCriticalVignette(t) {
+  if (S.screen !== 'play' || reducedMotion) return;
+  const frac = S.timeLeft / level().time;
+  const danger = Math.max(frac < 0.18 ? (0.18 - frac) / 0.18 : 0, S.hearts <= 2 ? 0.55 : 0);
+  if (danger <= 0) return;
+  const pulse = 0.75 + 0.25 * Math.sin(t * 5.2);
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.34, W / 2, H / 2, H * 0.78);
+  g.addColorStop(0, 'rgba(160,20,40,0)');
+  g.addColorStop(1, `rgba(160,20,40,${0.42 * danger * pulse})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawDreamTransition(t) {
+  if (reducedMotion) return;
+  const age = (S.elapsed - S.transitionAt) / 0.7;
+  if (age < 0 || age > 1) return;
+  const a = Math.sin(age * Math.PI);
+  ctx.fillStyle = `rgba(247,240,220,${0.34 * a})`;
+  ctx.fillRect(0, 0, W, H);
+  drawPetals(0, 0, W, H, t * 2.2, 42, 0.95 * a + 0.1);
+}
+
 function drawMarkers(t) {
   for (const d of level().diffs) {
     const isFound = S.found.has(d.id);
@@ -337,8 +444,8 @@ function drawMarkers(t) {
     for (const p of PANELS) {
       const cx = p.x + d.x, cy = p.y + d.y;
       if (isFound) {
-        const age = Math.min(1, Math.max(0, (S.elapsed - (S.foundAt[d.id] ?? -9)) / 0.32));
-        const pop = reducedMotion ? 1 : 1 - 0.35 * Math.pow(1 - age, 2) + Math.sin(age * Math.PI) * 0.14;
+        const age = clamp01((S.elapsed - (S.foundAt[d.id] ?? -9)) / 0.55);
+        const pop = reducedMotion ? 1 : 0.35 + 0.65 * spring01(age);
         ctx.save();
         ctx.translate(cx, cy); ctx.scale(pop, pop); ctx.translate(-cx, -cy);
         ctx.beginPath(); ctx.arc(cx, cy, d.r * 0.78, 0, Math.PI * 2);
@@ -464,8 +571,12 @@ function drawHud() {
   ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.35)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
   rr(W - 252, 12, 228, 86, 20); ctx.fillStyle = rg; ctx.fill(); ctx.restore();
   rr(W - 252, 12, 228, 86, 20); ctx.strokeStyle = 'rgba(255,217,102,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
-  text(`SCORE ${S.score}`, W - 44, 34, 23, '#f7f0dc', 'right', 800, 0.4);
-  for (let i = 0; i < MAX_HEARTS; i++) heart(W - 196 + i * 34, 66, 1, i < S.hearts);
+  text(`SCORE ${Math.round(S.displayScore)}`, W - 44, 34, 23, '#f7f0dc', 'right', 800, 0.4);
+  for (let i = 0; i < MAX_HEARTS; i++) {
+    const popAge = clamp01((S.elapsed - S.heartPopAt) / 0.45);
+    const hs = (!reducedMotion && i === S.hearts) ? 1 + 0.55 * Math.sin(popAge * Math.PI) : 1;
+    heart(W - 196 + i * 34, 66, hs, i < S.hearts);
+  }
   for (let i = 0; i < MAX_HINTS; i++) {
     const hx = W - 178 + i * 34;
     ctx.beginPath(); ctx.arc(hx, 88, 10, 0, Math.PI * 2);
@@ -483,9 +594,18 @@ function drawHud() {
     pill(W / 2 - w / 2, PANEL_Y + PANEL_H + 10, w, 36, 'rgba(16,34,24,0.88)');
     text(S.message, W / 2, PANEL_Y + PANEL_H + 29, 18, '#ffe9a8');
   }
-  if (S.combo >= 3 && S.screen === 'play') {
-    pill(198, 72, 118, 28, 'rgba(120,20,45,0.72)', 'rgba(255,143,171,0.6)');
-    text(`COMBO x${S.combo}`, 257, 87, 15, '#ffd6e0', 'center', 900, 0.8);
+  if (S.combo >= 2 && S.screen === 'play') {
+    const heat = Math.min(1, (S.combo - 2) / 5);
+    const popAge = clamp01((S.elapsed - S.comboAt) / 0.5);
+    const scale = reducedMotion ? 1 : 0.8 + 0.2 * spring01(popAge) + heat * 0.12 * Math.sin(S.elapsed * 9);
+    ctx.save();
+    ctx.translate(257, 87); ctx.scale(scale, scale); ctx.translate(-257, -87);
+    const fg = ctx.createLinearGradient(198, 72, 316, 100);
+    fg.addColorStop(0, `rgba(${150 + heat * 105},${30 + heat * 60},45,0.85)`);
+    fg.addColorStop(1, `rgba(255,${120 - heat * 40},40,0.85)`);
+    pill(198, 72, 118, 28, fg, 'rgba(255,217,102,0.75)');
+    text(S.combo >= 5 ? `ON FIRE x${S.combo}` : `COMBO x${S.combo}`, 257, 87, 15, '#fff3d6', 'center', 900, 0.8);
+    ctx.restore();
   }
 }
 
@@ -512,6 +632,11 @@ function button(x, y, w, h, label, action, primary = false, dark = false) {
 }
 
 function overlayCard(w, h) {
+  const age = clamp01((S.elapsed - S.overlayAt) / 0.55);
+  if (!reducedMotion && age < 1) {
+    const sc = 0.82 + 0.18 * spring01(age);
+    ctx.translate(W / 2, H / 2); ctx.scale(sc, sc); ctx.translate(-W / 2, -H / 2);
+  }
   ctx.fillStyle = 'rgba(12,22,17,0.62)';
   ctx.fillRect(0, 0, W, H);
   const x = (W - w) / 2, y = (H - h) / 2;
@@ -618,8 +743,14 @@ function drawPaused() {
 function drawFx() {
   for (const p of S.particles) {
     ctx.globalAlpha = Math.max(0, 1 - p.age / p.life);
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    ctx.fillStyle = p.color; ctx.fill();
+    ctx.fillStyle = p.color;
+    if (p.petal) {
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot || 0);
+      ctx.beginPath(); ctx.ellipse(0, 0, p.r * 1.9, p.r, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    }
   }
   ctx.globalAlpha = 1;
   for (const f of S.floaters) {
@@ -647,14 +778,22 @@ function render(t) {
     ctx.translate(Math.sin(S.elapsed * 90) * 7 * k, Math.cos(S.elapsed * 110) * 4 * k);
   }
   drawBackground();
+  drawPetals(0, 0, W, H, shotMode ? 2.5 : S.elapsed, 22, 0.4);
   if (S.screen === 'title') {
     drawTitle(t);
   } else {
     drawPanels(t);
+    drawRings();
     drawHud();
     drawMagnifier();
     drawCrosshair();
     drawFx();
+    drawCriticalVignette(t);
+    if (!reducedMotion && S.elapsed < S.flashUntil) {
+      ctx.fillStyle = `rgba(255,244,200,${0.5 * (S.flashUntil - S.elapsed) / 0.45})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+    drawDreamTransition(t);
     if (S.screen === 'clear') drawClear();
     else if (S.screen === 'over') drawOver();
     else if (S.screen === 'complete') drawComplete();
@@ -680,8 +819,12 @@ function frame(now) {
         gameOver('Time is up.');
       }
     }
+    S.displayScore += (S.score - S.displayScore) * Math.min(1, dt * 7);
+    if (Math.abs(S.score - S.displayScore) < 1) S.displayScore = S.score;
+    S.rings = S.rings.filter((r) => S.elapsed - r.start < 0.8);
     for (const p of S.particles) {
       p.age += dt;
+      if (p.vr) p.rot += p.vr * dt;
       p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt;
     }
     S.particles = S.particles.filter((p) => p.age < p.life);
@@ -792,6 +935,7 @@ function stageShot(name) {
     S.score = 4850; S.best = 4850;
     S.stars = [3, 3, 2, 3, 2, 3];
     S.hearts = 4; S.hints = 1; S.timeLeft = 42;
+    S.displayScore = 4850; S.overlayAt = S.elapsed - 1;
     S.screen = 'complete';
     return;
   }
@@ -809,7 +953,24 @@ function stageShot(name) {
   S.hearts = stage.hearts;
   S.hints = stage.hints;
   S.timeLeft = stage.time;
-  S.combo = 3;
+  S.combo = 4;
+  S.comboAt = S.elapsed - 0.18;
+  S.displayScore = stage.score - 40;
+  S.transitionAt = -9;
+  level().diffs.slice(0, stage.found).forEach((d, i) => { S.foundAt[d.id] = S.elapsed - 0.12 - i * 0.06; });
+  const lastD = level().diffs[stage.found - 1];
+  for (const pp of PANELS) {
+    S.rings.push({ x: pp.x + lastD.x, y: pp.y + lastD.y, start: S.elapsed - 0.16, color: '#2fbf71', maxR: lastD.r * 2.6 });
+    S.rings.push({ x: pp.x + lastD.x, y: pp.y + lastD.y, start: S.elapsed - 0.06, color: '#ffd23e', maxR: lastD.r * 1.9 });
+  }
+  S.floaters.push({ x: PANELS[1].x + lastD.x, y: PANELS[1].y + lastD.y - lastD.r - 8, text: '+175', until: S.elapsed + 0.75, color: '#ffe66d' });
+  for (let i = 0; i < 26; i++) {
+    const a = (i / 26) * Math.PI * 2;
+    S.particles.push({ x: PANELS[1].x + lastD.x + Math.cos(a) * (18 + i % 5 * 9),
+      y: PANELS[1].y + lastD.y + Math.sin(a) * (14 + i % 4 * 8),
+      vx: 0, vy: 0, life: 1, age: 0.25, r: 2.6 + (i % 3), petal: i % 2 === 0,
+      rot: a, vr: 0, color: ['#ffd23e', '#ff8fab', '#7cc46a', '#ffffff'][i % 4] });
+  }
   S.screen = 'play';
   S.message = level().diffs[stage.found - 1].label;
   S.messageUntil = S.elapsed + 10;
