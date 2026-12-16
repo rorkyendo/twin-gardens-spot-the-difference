@@ -53,6 +53,7 @@ const S = {
   particles: [],
   floaters: [], // score popups {x, y, text, until, color}
   shakeUntil: 0,
+  foundAt: {},
   best: Number(localStorage.getItem('twin-gardens-best') || 0),
   unlocked: Math.min(LEVELS.length - 1, Number(localStorage.getItem('twin-gardens-unlocked') || 0)),
   stars: JSON.parse(localStorage.getItem('twin-gardens-stars') || '[]'),
@@ -60,6 +61,7 @@ const S = {
 };
 
 const mouse = { x: -100, y: -100, down: false };
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const crosshair = { panel: 0, x: PANEL_W / 2, y: PANEL_H / 2, active: false };
 let buttons = []; // {x, y, w, h, label, action, primary}
 let view = { scale: 1, ox: 0, oy: 0 };
@@ -77,6 +79,7 @@ function toast(text, seconds = 2.4) {
 function startLevel(index, keepScore = true) {
   S.level = index;
   S.found = new Set();
+  S.foundAt = {};
   S.hearts = MAX_HEARTS;
   S.hints = MAX_HINTS;
   S.combo = 0;
@@ -131,6 +134,7 @@ function gameOver(reason) {
 // ---------- actions ----------
 
 function burst(panel, x, y, color = '#ffd23e') {
+  if (reducedMotion) return;
   const px = PANELS[panel].x + x, py = PANELS[panel].y + y;
   for (let i = 0; i < 22; i++) {
     const a = Math.random() * Math.PI * 2;
@@ -156,6 +160,7 @@ function markAt(panel, x, y) {
   }
   if (bestDiff) {
     S.found.add(bestDiff.id);
+    S.foundAt[bestDiff.id] = S.elapsed;
     S.combo += 1;
     const gained = 100 + (S.combo - 1) * 25;
     S.score += gained;
@@ -210,18 +215,25 @@ function useHint() {
 // ---------- drawing: chrome ----------
 
 function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
-function text(str, x, y, size, color, align = 'center', weight = 700) {
+function text(str, x, y, size, color, align = 'center', weight = 700, tracking = 0) {
   ctx.font = `${weight} ${size}px "Segoe UI", system-ui, -apple-system, sans-serif`;
+  try { ctx.letterSpacing = tracking + 'px'; } catch (e) { /* older canvas */ }
   ctx.textAlign = align;
   ctx.textBaseline = 'middle';
   ctx.fillStyle = color;
   ctx.fillText(str, x, y);
+  try { ctx.letterSpacing = '0px'; } catch (e) { /* noop */ }
 }
-function pill(x, y, w, h, fill) {
+function pill(x, y, w, h, fill, stroke = 'rgba(255,217,102,0.35)') {
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.35)';
+  ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
   rr(x, y, w, h, h / 2);
   ctx.fillStyle = fill;
   ctx.fill();
-  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.restore();
+  rr(x, y, w, h, h / 2);
+  ctx.strokeStyle = stroke;
   ctx.lineWidth = 1.5;
   ctx.stroke();
 }
@@ -253,6 +265,18 @@ function drawBackground() {
   g.addColorStop(1, '#17251f');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(W / 2, 330, 80, W / 2, 330, 760);
+  glow.addColorStop(0, 'rgba(255,217,102,0.14)');
+  glow.addColorStop(0.55, 'rgba(124,196,106,0.05)');
+  glow.addColorStop(1, 'rgba(0,0,0,0.28)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(247,240,220,0.05)';
+  for (let gx = 18; gx < W; gx += 36) {
+    for (let gy = 14; gy < H; gy += 36) {
+      ctx.beginPath(); ctx.arc(gx + ((gy / 36) % 2) * 18, gy, 1.6, 0, Math.PI * 2); ctx.fill();
+    }
+  }
   // soft decorative leaves in the corners
   ctx.save();
   ctx.globalAlpha = 0.16;
@@ -283,10 +307,24 @@ function drawPanels(t) {
     rr(x, y, PANEL_W, PANEL_H, 15);
     ctx.clip();
     ctx.drawImage(panelCanvas[i], x, y);
+    const light = ctx.createLinearGradient(x, y, x, y + PANEL_H);
+    light.addColorStop(0, 'rgba(255,244,200,0.10)');
+    light.addColorStop(0.45, 'rgba(255,255,255,0)');
+    light.addColorStop(1, 'rgba(20,40,28,0.13)');
+    ctx.fillStyle = light;
+    ctx.fillRect(x, y, PANEL_W, PANEL_H);
     ctx.restore();
+    rr(x - 5, y - 5, PANEL_W + 10, PANEL_H + 10, 20);
+    ctx.strokeStyle = 'rgba(255,183,3,0.55)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    rr(x, y, PANEL_W, PANEL_H, 15);
+    ctx.strokeStyle = 'rgba(23,37,31,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
     // panel caption chip
     pill(x + 14, y + PANEL_H - 40, i === 0 ? 96 : 118, 28, 'rgba(23,37,31,0.72)');
-    text(i === 0 ? 'ORIGINAL' : 'TWIN COPY', x + 14 + (i === 0 ? 48 : 59), y + PANEL_H - 25, 14, '#f7f0dc');
+    text(i === 0 ? 'ORIGINAL' : 'TWIN COPY', x + 14 + (i === 0 ? 48 : 59), y + PANEL_H - 25, 13, '#f7f0dc', 'center', 800, 1.6);
   }
   drawMarkers(t);
 }
@@ -299,6 +337,10 @@ function drawMarkers(t) {
     for (const p of PANELS) {
       const cx = p.x + d.x, cy = p.y + d.y;
       if (isFound) {
+        const age = Math.min(1, Math.max(0, (S.elapsed - (S.foundAt[d.id] ?? -9)) / 0.32));
+        const pop = reducedMotion ? 1 : 1 - 0.35 * Math.pow(1 - age, 2) + Math.sin(age * Math.PI) * 0.14;
+        ctx.save();
+        ctx.translate(cx, cy); ctx.scale(pop, pop); ctx.translate(-cx, -cy);
         ctx.beginPath(); ctx.arc(cx, cy, d.r * 0.78, 0, Math.PI * 2);
         ctx.strokeStyle = '#2fbf71'; ctx.lineWidth = 5; ctx.stroke();
         ctx.beginPath(); ctx.arc(cx, cy, d.r * 0.78, 0, Math.PI * 2);
@@ -312,6 +354,7 @@ function drawMarkers(t) {
         ctx.lineTo(cx + d.r * 0.55 - 1.5, cy - d.r * 0.55 + 5);
         ctx.lineTo(cx + d.r * 0.55 + 7, cy - d.r * 0.55 - 5);
         ctx.stroke();
+        ctx.restore();
       } else {
         const pulse = d.r * (0.85 + 0.22 * Math.sin(t * 7));
         ctx.beginPath(); ctx.arc(cx, cy, pulse, 0, Math.PI * 2);
@@ -338,15 +381,20 @@ function drawMagnifier() {
     const p = PANELS[i];
     const lx = mouse.x - p.x, ly = mouse.y - p.y;
     if (lx < 0 || ly < 0 || lx > PANEL_W || ly > PANEL_H) continue;
-    const R = 74, zoom = 1.9;
+    const R = 60, zoom = 2.15;
     ctx.save();
     ctx.beginPath(); ctx.arc(mouse.x, mouse.y, R, 0, Math.PI * 2); ctx.clip();
     ctx.drawImage(panelCanvas[i],
       lx - R / zoom, ly - R / zoom, (R * 2) / zoom, (R * 2) / zoom,
       mouse.x - R, mouse.y - R, R * 2, R * 2);
     ctx.restore();
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 6;
     ctx.beginPath(); ctx.arc(mouse.x, mouse.y, R, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(247,240,220,0.95)'; ctx.lineWidth = 4; ctx.stroke();
+    ctx.strokeStyle = '#ffb703'; ctx.lineWidth = 5; ctx.stroke();
+    ctx.restore();
+    ctx.beginPath(); ctx.arc(mouse.x, mouse.y, R - 4, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(247,240,220,0.9)'; ctx.lineWidth = 2; ctx.stroke();
     ctx.beginPath(); ctx.arc(mouse.x, mouse.y, R + 4, 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(23,37,31,0.55)'; ctx.lineWidth = 2; ctx.stroke();
     // handle
@@ -379,8 +427,9 @@ function drawCrosshair() {
 
 function drawHud() {
   // level name + progress dots
-  text(`LEVEL ${S.level + 1} · ${level().name.toUpperCase()}`, 28, 34, 25, '#f7f0dc', 'left', 800);
-  text(level().sub, 28, 62, 16, 'rgba(247,240,220,0.72)', 'left', 500);
+  text('TWIN GARDENS', 28, 20, 12, '#ffd23e', 'left', 800, 3.2);
+  text(`LEVEL ${S.level + 1} · ${level().name.toUpperCase()}`, 28, 46, 25, '#f7f0dc', 'left', 800, 0.6);
+  text(level().sub, 28, 70, 15, 'rgba(247,240,220,0.72)', 'left', 500);
   LEVELS.forEach((_, i) => {
     ctx.beginPath(); ctx.arc(34 + i * 24, 86, 6.5, 0, Math.PI * 2);
     ctx.fillStyle = i === S.level ? '#ffd23e' : i < S.level ? '#57ab67' : 'rgba(255,255,255,0.25)';
@@ -388,7 +437,10 @@ function drawHud() {
   });
   // remaining counter, centre stage
   const left = remaining();
-  pill(W / 2 - 168, 14, 336, 62, 'rgba(0,0,0,0.34)');
+  const cg = ctx.createLinearGradient(0, 14, 0, 76);
+  cg.addColorStop(0, 'rgba(16,34,24,0.88)');
+  cg.addColorStop(1, 'rgba(16,34,24,0.62)');
+  pill(W / 2 - 168, 14, 336, 62, cg);
   text(String(left), W / 2 - 108, 46, 42, '#ffd23e', 'center', 900);
   text(left === 1 ? 'difference left' : 'differences left', W / 2 + 34, 38, 19, '#f7f0dc', 'center', 700);
   text(`found ${S.found.size} of ${level().diffs.length}`, W / 2 + 34, 62, 15, 'rgba(247,240,220,0.75)', 'center', 500);
@@ -401,40 +453,59 @@ function drawHud() {
     ctx.fillStyle = frac < 0.18 ? '#ff5d73' : frac < 0.4 ? '#ffb703' : '#57ab67';
     ctx.fill();
   }
+  pill(W / 2 + 184, 22, 92, 46, 'rgba(16,34,24,0.66)');
   const secs = Math.ceil(S.timeLeft);
   text(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`,
-    W / 2 + 196, 46, 30, frac < 0.18 ? '#ff8fa3' : '#f7f0dc', 'left', 800);
-  // score, hearts, hints on the right
-  text(`SCORE ${S.score}`, W - 28, 30, 24, '#f7f0dc', 'right', 800);
-  for (let i = 0; i < MAX_HEARTS; i++) heart(W - 178 + i * 34, 64, 1, i < S.hearts);
+    W / 2 + 230, 46, 28, frac < 0.18 ? '#ff8fa3' : '#f7f0dc', 'center', 800);
+  // score, hearts, hints on the right, grouped in one card
+  const rg = ctx.createLinearGradient(0, 12, 0, 98);
+  rg.addColorStop(0, 'rgba(16,34,24,0.82)');
+  rg.addColorStop(1, 'rgba(16,34,24,0.55)');
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.35)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 4;
+  rr(W - 252, 12, 228, 86, 20); ctx.fillStyle = rg; ctx.fill(); ctx.restore();
+  rr(W - 252, 12, 228, 86, 20); ctx.strokeStyle = 'rgba(255,217,102,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+  text(`SCORE ${S.score}`, W - 44, 34, 23, '#f7f0dc', 'right', 800, 0.4);
+  for (let i = 0; i < MAX_HEARTS; i++) heart(W - 196 + i * 34, 66, 1, i < S.hearts);
   for (let i = 0; i < MAX_HINTS; i++) {
-    const hx = W - 160 + i * 34;
+    const hx = W - 178 + i * 34;
     ctx.beginPath(); ctx.arc(hx, 88, 10, 0, Math.PI * 2);
     ctx.fillStyle = i < S.hints ? '#ffd23e' : 'rgba(255,255,255,0.18)';
     ctx.fill();
     text('?', hx, 89, 14, i < S.hints ? '#5a3a00' : 'rgba(255,255,255,0.5)');
   }
-  text('hints', W - 28, 88, 14, 'rgba(247,240,220,0.7)', 'right', 500);
+  text('HINTS', W - 44, 88, 12, 'rgba(247,240,220,0.7)', 'right', 700, 1.8);
   // footer: controls + message
   text('Click a difference in either picture · H hint · P pause · R restart · M sound · Arrows + Enter to mark',
-    W / 2, H - 22, 15.5, 'rgba(247,240,220,0.62)', 'center', 500);
+    W / 2, H - 13, 14, 'rgba(247,240,220,0.55)', 'center', 500);
   if (S.message && S.elapsed < S.messageUntil) {
     ctx.font = '700 19px "Segoe UI", system-ui, sans-serif';
     const w = ctx.measureText(S.message).width + 44;
-    pill(W / 2 - w / 2, PANEL_Y + PANEL_H - 54, w, 36, 'rgba(0,0,0,0.55)');
-    text(S.message, W / 2, PANEL_Y + PANEL_H - 35, 19, '#ffe9a8');
+    pill(W / 2 - w / 2, PANEL_Y + PANEL_H + 10, w, 36, 'rgba(16,34,24,0.88)');
+    text(S.message, W / 2, PANEL_Y + PANEL_H + 29, 18, '#ffe9a8');
   }
   if (S.combo >= 3 && S.screen === 'play') {
-    text(`COMBO x${S.combo}`, 176, 86, 17, '#ff8fab', 'left', 900);
+    pill(198, 72, 118, 28, 'rgba(120,20,45,0.72)', 'rgba(255,143,171,0.6)');
+    text(`COMBO x${S.combo}`, 257, 87, 15, '#ffd6e0', 'center', 900, 0.8);
   }
 }
 
 function button(x, y, w, h, label, action, primary = false, dark = false) {
   buttons.push({ x, y, w, h, label, action });
   const hover = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+  ctx.save();
+  ctx.shadowColor = primary ? 'rgba(255,183,3,0.45)' : 'rgba(0,0,0,0.3)';
+  ctx.shadowBlur = hover ? 20 : 12; ctx.shadowOffsetY = hover ? 5 : 3;
   rr(x, y, w, h, h / 2);
-  ctx.fillStyle = primary ? (hover ? '#ffc93e' : '#ffb703') : dark ? (hover ? 'rgba(44,95,70,0.18)' : 'rgba(44,95,70,0.09)') : (hover ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.13)');
+  if (primary) {
+    const bg = ctx.createLinearGradient(0, y, 0, y + h);
+    bg.addColorStop(0, hover ? '#ffd23e' : '#ffc93e');
+    bg.addColorStop(1, hover ? '#ffb703' : '#f59e0b');
+    ctx.fillStyle = bg;
+  } else {
+    ctx.fillStyle = dark ? (hover ? 'rgba(44,95,70,0.18)' : 'rgba(44,95,70,0.09)') : (hover ? 'rgba(255,255,255,0.24)' : 'rgba(255,255,255,0.13)');
+  }
   ctx.fill();
+  ctx.restore();
   ctx.strokeStyle = primary ? 'rgba(90,58,0,0.35)' : dark ? 'rgba(44,95,70,0.45)' : 'rgba(255,255,255,0.35)';
   ctx.lineWidth = 2; ctx.stroke();
   text(label, x + w / 2, y + h / 2 + 1, 20, primary ? '#4a2f00' : dark ? '#2c5f46' : '#f7f0dc', 'center', 800);
@@ -449,6 +520,10 @@ function overlayCard(w, h) {
   rr(x, y, w, h, 26);
   ctx.fillStyle = '#fdf6e3'; ctx.fill();
   ctx.restore();
+  rr(x, y, w, h, 26);
+  ctx.strokeStyle = 'rgba(255,183,3,0.7)'; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.fillStyle = '#ffb703';
+  rr(x + w / 2 - 44, y + 16, 88, 5, 2.5); ctx.fill();
   return { x, y };
 }
 
@@ -456,8 +531,11 @@ function drawTitle(t) {
   drawPanels(t);
   ctx.fillStyle = 'rgba(12,22,17,0.55)';
   ctx.fillRect(0, 0, W, H);
-  text('TWIN GARDENS', W / 2, 168, 84, '#f7f0dc', 'center', 900);
-  text('SPOT THE DIFFERENCE', W / 2, 228, 30, '#ffd23e', 'center', 800);
+  text('TWIN GARDENS', W / 2, 168, 84, '#f7f0dc', 'center', 900, 2);
+  text('SPOT THE DIFFERENCE', W / 2, 228, 30, '#ffd23e', 'center', 800, 6);
+  ctx.fillStyle = 'rgba(255,210,62,0.8)';
+  rr(W / 2 - 300, 222, 86, 3, 1.5); ctx.fill();
+  rr(W / 2 + 214, 222, 86, 3, 1.5); ctx.fill();
   text('Six twin pictures. Every copy hides a handful of changes — find them all before time runs out.',
     W / 2, 276, 19, 'rgba(247,240,220,0.9)', 'center', 500);
   text('Wrong clicks cost a heart and 5 seconds. Hover for the magnifier, or use arrows + Enter.',
@@ -476,7 +554,7 @@ function drawTitle(t) {
     ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.lineWidth = 1.6; ctx.stroke();
     text(String(i + 1), bx + bw / 2, by + 26, 26, locked ? 'rgba(247,240,220,0.4)' : '#ffd23e', 'center', 900);
-    text(locked ? '🔒' : lv.name, bx + bw / 2, by + 54, locked ? 18 : 14.5,
+    text(locked ? 'LOCKED' : lv.name, bx + bw / 2, by + 54, locked ? 18 : 14.5,
       locked ? 'rgba(247,240,220,0.5)' : '#f7f0dc', 'center', 700);
     if (!locked) {
       for (let s = 0; s < 3; s++) {
@@ -516,7 +594,7 @@ function drawOver() {
 
 function drawComplete() {
   const { x, y } = overlayCard(620, 420);
-  text('🏆 TWIN GARDENS MASTER', W / 2, y + 66, 36, '#2c5f46', 'center', 900);
+  text('TWIN GARDENS MASTER', W / 2, y + 66, 36, '#2c5f46', 'center', 900, 1);
   text('All six twin pictures solved. Sharp eyes!', W / 2, y + 106, 19, '#5a6b5a', 'center', 500);
   const totalStars = S.stars.reduce((a, b) => a + (b || 0), 0);
   for (let s = 0; s < 3; s++) {
@@ -547,6 +625,10 @@ function drawFx() {
   for (const f of S.floaters) {
     const age = 1.1 - (f.until - S.elapsed);
     ctx.globalAlpha = Math.max(0, 1 - age / 1.1);
+    ctx.font = '900 24px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(16,34,24,0.85)';
+    ctx.strokeText(f.text, f.x, f.y - age * 44);
     text(f.text, f.x, f.y - age * 44, 24, f.color, 'center', 900);
   }
   ctx.globalAlpha = 1;
@@ -560,7 +642,7 @@ function render(t) {
   ctx.fillStyle = '#17251f';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.setTransform(view.scale, 0, 0, view.scale, view.ox, view.oy);
-  if (S.elapsed < S.shakeUntil) {
+  if (!reducedMotion && S.elapsed < S.shakeUntil) {
     const k = (S.shakeUntil - S.elapsed) / 0.32;
     ctx.translate(Math.sin(S.elapsed * 90) * 7 * k, Math.cos(S.elapsed * 110) * 4 * k);
   }
